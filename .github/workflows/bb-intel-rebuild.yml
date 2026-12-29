@@ -167,6 +167,18 @@ jobs:
                       target = parts[i + 1]
                       if target in ('darwin-arm64', 'darwin-ia32') or target.startswith(('linux-', 'win32-', 'android-', 'freebsd-')):
                           return 'foreign prebuild: ' + target
+                      # better-sqlite3 ships flat prebuild filenames, not platform directories.
+                      if i > 0 and parts[i - 1] == 'better-sqlite3' and i + 2 == len(parts):
+                          if target == 'darwin-arm64.node' and (path.parent / 'darwin-x64.node').is_file():
+                              return 'foreign SQLite prebuild: ' + target
+                      # fs-native-extensions includes iOS device/simulator prebuilds.
+                      # They cannot run on macOS, even when the CPU slice is x86_64.
+                      if i > 0 and parts[i - 1] == 'fs-native-extensions' and target in (
+                          'ios-arm64', 'ios-arm64-simulator', 'ios-x64-simulator'
+                      ):
+                          mac_prebuild = app.joinpath(*parts[:i + 1], 'darwin-x64', path.name)
+                          if mac_prebuild.is_file():
+                              return 'foreign iOS prebuild: ' + target
               # Only trust explicit npm platform restrictions on the owning package.
               for parent in path.parents:
                   if parent == app:
