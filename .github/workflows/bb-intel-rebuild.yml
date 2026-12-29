@@ -1,5 +1,7 @@
 name: BB Intel DMG
 on:
+  push:
+    branches: [signed-auto-update]
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
@@ -16,12 +18,12 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: bb-intel-rebuild
+  group: bb-intel-rebuild-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   discover:
-    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_AUTO_RELEASE == 'true'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == 'signed-auto-update') || vars.ENABLE_AUTO_RELEASE == 'true'
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.select.outputs.build }}
@@ -32,7 +34,7 @@ jobs:
       - id: select
         env:
           GH_TOKEN: ${{ github.token }}
-          REQUESTED: ${{ inputs.version }}
+          REQUESTED: ${{ (github.event_name == 'push' && '0.52.1') || inputs.version }}
           PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
         shell: bash
         run: |
