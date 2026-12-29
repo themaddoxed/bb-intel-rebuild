@@ -1,0 +1,220 @@
+name: BB Intel DMG
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable version, e.g. 0.52.1; blank selects newest'
+        type: string
+        default: ''
+      publish:
+        description: 'Publish an unofficial release after checks'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: bb-intel-rebuild
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_AUTO_RELEASE == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.select.outputs.build }}
+      version: ${{ steps.select.outputs.version }}
+      tag: ${{ steps.select.outputs.tag }}
+      sha: ${{ steps.select.outputs.sha }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.version }}
+          PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED" ]]; then
+            [[ "$REQUESTED" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            tag="desktop-v$REQUESTED"
+            release="$(gh api "repos/get-bb/bb/releases/tags/$tag")"
+            jq -e --arg tag "$tag" '.tag_name == $tag and (.draft|not) and (.prerelease|not)' <<<"$release" >/dev/null
+          else
+            # Ignore the moving desktop-latest pointer, nightly, and box releases.
+            tag="$(gh api --paginate repos/get-bb/bb/releases?per_page=100 | jq -rs '[.[][] | select((.draft|not) and (.prerelease|not) and (.tag_name|test("^desktop-v[0-9]+\\.[0-9]+\\.[0-9]+$")))] | sort_by(.tag_name | sub("^desktop-v";"") | split(".") | map(tonumber)) | last | .tag_name // empty')"
+            [[ "$tag" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
+          version="${tag#desktop-v}"
+          sha="$(gh api "repos/get-bb/bb/commits/$tag" --jq .sha)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          target="intel-v$version"
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg t "$target" '[.[][] | select(.tag_name==$t and (.draft|not))] | length')"
+          build=true
+          if [[ "$PUBLISH" == true && "$existing" != 0 ]]; then build=false; fi
+          printf 'version=%s\ntag=%s\nsha=%s\nbuild=%s\n' "$version" "$tag" "$sha" "$build" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.build == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.discover.outputs.version }}
+      UPSTREAM_SHA: ${{ needs.discover.outputs.sha }}
+      UPSTREAM_TAG: ${{ needs.discover.outputs.tag }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      BB_TELEMETRY: 'false'
+      BB_DESKTOP_RELEASE_CHANNEL: latest
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: get-bb/bb
+          ref: ${{ needs.discover.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '22.x'
+          architecture: x64
+          package-manager-cache: false
+      - name: Verify host and install upstream pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(node -p process.arch)" = x64
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          test "$(node -p "require('./apps/desktop/package.json').version")" = "$VERSION"
+          test "$(node -p "require('./packages/bb-app/package.json').version")" = "$VERSION"
+          pm="$(node -p "require('./package.json').packageManager")"
+          [[ "$pm" =~ ^pnpm@[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          npm install --global "$pm"
+          test "$(pnpm --version)" = "${pm#pnpm@}"
+      - name: Adapt upstream packaging and disable ARM update channel
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path('apps/desktop/electron-builder.config.json')
+          cfg = json.loads(p.read_text())
+          targets = cfg['mac']['target']
+          assert {x['target'] for x in targets} == {'dmg', 'zip'}, targets
+          for target in targets:
+              assert target['arch'] == ['arm64'], target
+              target['arch'] = ['x64']
+          assert cfg['afterPack'] == 'scripts/prepare-native-modules.cjs'
+          cfg['mac']['identity'] = None
+          cfg['mac']['notarize'] = False
+          p.write_text(json.dumps(cfg, indent=2) + '\n')
+          p = Path('apps/desktop/src/desktop-update-provider.ts')
+          src = p.read_text()
+          old = '  if (args.platform === "macos" || args.platform === "windows") {'
+          assert src.count(old) == 1, 'Updater changed upstream: review required'
+          src = src.replace(old, '  if (args.platform === "macos" && process.arch === "x64") {\n    return { autoUpdate: false, versionCheck: false };\n  }\n' + old)
+          p.write_text(src)
+          PY
+          git diff --check
+          git diff -- apps/desktop/electron-builder.config.json apps/desktop/src/desktop-update-provider.ts > "$RUNNER_TEMP/intel.patch"
+      - name: Install and build upstream runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --prefer-offline
+          pnpm exec turbo run build --filter=bb-app --filter=@bb/desktop --output-logs=new-only
+          ELECTRON_RUN_AS_NODE=1 pnpm --filter @bb/desktop exec electron --version
+          test "$(ELECTRON_RUN_AS_NODE=1 pnpm --filter @bb/desktop exec electron -p process.arch)" = x64
+      - name: Package x64 using upstream afterPack
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/run-electron-builder.mjs --mac --x64 --publish never
+      - name: Smoke test app and validate DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/desktop run smoke:packaged
+          release="$PWD/apps/desktop/release"
+          app="$(find "$release" -type d -name bb.app -print -quit)"
+          test -n "$app"
+          binary="$app/Contents/MacOS/bb"
+          test "$(lipo -archs "$binary")" = x86_64
+          # Other-platform prebuilds may coexist in an npm package.
+          # Check active binaries, excluding explicitly platform-tagged foreign prebuilds.
+          count=0
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              */prebuilds/darwin-arm64/*|*/prebuilds/linux-*/*|*/prebuilds/win32-*/*|*/@parcel/watcher-darwin-arm64/*|*/@parcel/watcher-linux-*/*|*/@parcel/watcher-win32-*/*) continue ;;
+            esac
+            if file "$f" | grep -q 'Mach-O'; then
+              lipo -verify_arch x86_64 "$f"
+              count=$((count+1))
+            fi
+          done < <(find "$app" -type f \( -name '*.node' -o -name spawn-helper \) -print0)
+          test "$count" -gt 0
+          dmg="$release/bb-$VERSION-x64.dmg"
+          test -s "$dmg"
+          hdiutil verify "$dmg"
+          mount="$(mktemp -d)"
+          trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount" 2>/dev/null || true' EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          test "$(lipo -archs "$mount/bb.app/Contents/MacOS/bb")" = x86_64
+          hdiutil detach "$mount"
+          rmdir "$mount"
+          trap - EXIT
+          mkdir "$RUNNER_TEMP/deliver"
+          cp "$dmg" "$RUNNER_TEMP/deliver/"
+          cp LICENSE "$RUNNER_TEMP/deliver/LICENSE"
+          cp "$RUNNER_TEMP/intel.patch" "$RUNNER_TEMP/deliver/intel.patch"
+          printf 'upstream=%s\ntag=%s\ncommit=%s\nworkflow=%s\nrun=%s\n' get-bb/bb "$UPSTREAM_TAG" "$UPSTREAM_SHA" "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/deliver/BUILD-INFO.txt"
+          (cd "$RUNNER_TEMP/deliver"; shasum -a 256 "bb-$VERSION-x64.dmg" LICENSE intel.patch BUILD-INFO.txt > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: bb-intel-${{ needs.discover.outputs.version }}
+          path: ${{ runner.temp }}/deliver/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [discover, build]
+    if: github.event_name == 'schedule' || inputs.publish == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.discover.outputs.version }}
+      UPSTREAM_TAG: ${{ needs.discover.outputs.tag }}
+      UPSTREAM_SHA: ${{ needs.discover.outputs.sha }}
+      REQUESTED_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Publish validated artifact only (never run upstream code here)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "bb-intel-$VERSION" --dir "$dir"
+          cd "$dir"
+          sha256sum -c SHA256SUMS.txt
+          test -s "bb-$VERSION-x64.dmg"
+          grep -Fx "commit=$UPSTREAM_SHA" BUILD-INFO.txt
+          tag="intel-v$VERSION"
+          state="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg t "$tag" '[.[][] | select(.tag_name==$t)] | first | if . == null then "missing" elif .draft then "draft" else "published" end')"
+          if [[ "$state" == published ]]; then echo 'Already published'; exit 0; fi
+          if [[ "$state" == missing ]]; then
+            printf 'Unofficial Intel x86_64 rebuild of %s (%s). Not signed with Apple Developer ID or notarized. Built and smoke-tested on macOS 15 Intel; older OS versions are not tested. Official desktop auto-updates disabled; download future Intel releases manually. SHA256SUMS.txt, patch and upstream license included.\n' "$UPSTREAM_TAG" "$UPSTREAM_SHA" > "$RUNNER_TEMP/notes.md"
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BB $VERSION Intel (Unofficial)" --notes-file "$RUNNER_TEMP/notes.md" --draft
+          fi
+          gh release upload "$tag" "bb-$VERSION-x64.dmg" LICENSE intel.patch BUILD-INFO.txt SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$REQUESTED_VERSION" == "" ]]; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          else
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
+          fi
