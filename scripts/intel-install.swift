@@ -40,6 +40,12 @@ func launch(_ url: URL, args: [String]) throws -> NSRunningApplication {
     guard waitUntil(35, { done }) else { throw InstallError.invalid("Launch timed out; inspect before rollback") }
     if let fault = fault { throw fault }
     guard let result = result else { throw InstallError.invalid("Launch returned no application") }
+    guard result.processIdentifier > 1, !result.isTerminated else {
+        throw InstallError.invalid("Application exited before launch completed (pid=\(result.processIdentifier))")
+    }
+    guard sameApp(result, url) else {
+        throw InstallError.invalid("Unexpected launched application (pid=\(result.processIdentifier), bundle=\(result.bundleURL?.path ?? "nil"), expected=\(url.path))")
+    }
     return result
 }
 func sameApp(_ app: NSRunningApplication, _ target: URL) -> Bool {
@@ -76,8 +82,8 @@ func install() throws {
     var launched: NSRunningApplication?
     do {
         try fm.moveItem(at: candidate, to: target)
-        launched = try launch(target,args:["--bb-intel-health="+root.path,"--bb-intel-token="+tx.token])
-        guard let app = launched, sameApp(app,target) else { throw InstallError.invalid("Unexpected launched application") }
+        let app = try launch(target,args:["--bb-intel-health="+root.path,"--bb-intel-token="+tx.token])
+        launched = app
         _ = waitUntil(180) {
             if app.isTerminated { return true }
             guard !app.isTerminated, let data=try? Data(contentsOf:health),
@@ -102,7 +108,8 @@ func install() throws {
         let marker = try JSONSerialization.data(withJSONObject:["version":tx.version])
         try marker.write(to:failed,options:.atomic)
         log("ROLLED BACK \(tx.version)")
-        _ = try launch(target,args:[])
+        let restored = try launch(target,args:[])
+        log("Restored application launched (pid=\(restored.processIdentifier))")
     }
 }
 do { try install() }

@@ -1,22 +1,32 @@
 #!/bin/bash
 set -euo pipefail
 helper="$1"
-root="$(mktemp -d)"
+root="$(mktemp -d "${TMPDIR:-/tmp}/bb.XXXXXX")"
 root="$(cd "$root" && pwd -P)"
 trap 'rm -rf "$root"' EXIT
 # Minimal LaunchServices applications; no BB workspace/data touched.
 cat > "$root/fixture.swift" <<'SWIFT'
-import Foundation
+import AppKit
 import Darwin
-let args=CommandLine.arguments
-if args.contains(where:{$0.hasPrefix("--bb-intel-health=")}) {
-  if FileManager.default.fileExists(atPath:Bundle.main.bundlePath+"/fail"){exit(1)}
-  let dir=String(args.first(where:{$0.hasPrefix("--bb-intel-health=")})!.dropFirst(18))
-  let token=String(args.first(where:{$0.hasPrefix("--bb-intel-token=")})!.dropFirst(17))
-  let data=try! JSONSerialization.data(withJSONObject:["token":token,"version":"0.53.0","pid":getpid()])
-  try! data.write(to:URL(fileURLWithPath:dir+"/healthy.json"),options:.atomic)
-  Thread.sleep(forTimeInterval:8)
+// Let LaunchServices observe a finished launch before sending readiness.
+let app = NSApplication.shared
+let observer = NotificationCenter.default.addObserver(forName: NSApplication.didFinishLaunchingNotification, object: app, queue: .main) { _ in
+  let args=CommandLine.arguments
+  if let arg = args.first(where: { $0.hasPrefix("--bb-intel-health=") }) {
+    let dir = URL(fileURLWithPath: String(arg.dropFirst("--bb-intel-health=".count)))
+    let token = args.first(where: { $0.hasPrefix("--bb-intel-token=") })!.dropFirst("--bb-intel-token=".count)
+    let mode = dir.deletingLastPathComponent().lastPathComponent
+    if mode == "failed" { exit(1) }
+    let data = try! JSONSerialization.data(withJSONObject: ["token": String(token), "version": "0.53.0", "pid": getpid()])
+    try! data.write(to: dir.appendingPathComponent("healthy.json"), options: .atomic)
+    DispatchQueue.main.asyncAfter(deadline: .now() + (mode == "unstable" ? 1 : 10)) { exit(0) }
+  } else {
+    let marker = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("restored")
+    try! Data(String(getpid()).utf8).write(to: marker, options: .atomic)
+    DispatchQueue.main.asyncAfter(deadline: .now()+1) { exit(0) }
+  }
 }
+app.run()
 SWIFT
 swiftc -swift-version 5 -target x86_64-apple-macos13.0 "$root/fixture.swift" -o "$root/fixture"
 make_app(){
@@ -33,32 +43,44 @@ make_app(){
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleName</key><string>bb-update-fixture</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>LSBackgroundOnly</key><true/>
+<key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
 }
-for mode in healthy failed; do
+for mode in healthy failed unstable; do
   mkdir "$root/$mode"
   target="$root/$mode/bb.app"; txn="$root/$mode/.bb-intel-update-test"
   mkdir "$txn"
   make_app "$target" old
   make_app "$txn/candidate.app" new
-  if [[ "$mode" == failed ]]; then touch "$txn/candidate.app/fail"; fi
+  echo "$mode user settings" > "$root/$mode/settings"
+  cp "$root/$mode/settings" "$txn/reference"
   sleep 1 & pid=$!
   python3 - "$target" "$txn" "$pid" <<'PY'
 import json,sys,pathlib
 target,txn,pid=sys.argv[1:]
 pathlib.Path(txn,'transaction.json').write_text(json.dumps(dict(target=target,version="0.53.0",oldPid=int(pid),token="a"*64,failedPath=txn+"/failed.json")))
 PY
+  echo "Testing $mode"
   "$helper" "$txn"
+  cmp "$txn/reference" "$root/$mode/settings"
+  if [[ "$mode" == failed ]]; then
+    test ! -e "$txn/healthy.json"
+  else
+    test -s "$txn/healthy.json"
+  fi
   if [[ "$mode" == healthy ]]; then
     test "$(cat "$target/label")" = new
     test "$(cat "$txn/backup.app/label")" = old
-    sleep 4
+    test ! -e "$root/$mode/restored"
+    sleep 6
   else
     test "$(cat "$target/label")" = old
     test "$(cat "$txn/rejected.app/label")" = new
-    test -s "$txn/failed.json"
+    python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"version":"0.53.0"}' "$txn/failed.json"
+    for i in {1..50}; do [[ -s "$root/$mode/restored" ]] && break; sleep 0.1; done
+    test -s "$root/$mode/restored"
+    sleep 2
   fi
 done
 echo 'macOS LaunchServices replacement and rollback fixtures passed'
