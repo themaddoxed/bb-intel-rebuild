@@ -153,7 +153,7 @@ jobs:
               */prebuilds/darwin-arm64/*|*/prebuilds/linux-*/*|*/prebuilds/win32-*/*|*/@parcel/watcher-darwin-arm64/*|*/@parcel/watcher-linux-*/*|*/@parcel/watcher-win32-*/*) continue ;;
             esac
             if file "$f" | grep -q 'Mach-O'; then
-              lipo -verify_arch x86_64 "$f"
+              lipo "$f" -verify_arch x86_64
               count=$((count+1))
             fi
           done < <(find "$app" -type f \( -name '*.node' -o -name spawn-helper \) -print0)
