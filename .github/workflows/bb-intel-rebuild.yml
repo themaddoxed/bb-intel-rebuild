@@ -50,7 +50,7 @@ jobs:
           version="${tag#desktop-v}"
           sha="$(gh api "repos/get-bb/bb/commits/$tag" --jq .sha)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          target="intel-v$version-r1"
+          target="intel-v$version-r2"
           existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg t "$target" '[.[][] | select(.tag_name==$t and (.draft|not))] | length')"
           build=true
           if [[ "$PUBLISH" == true && "$existing" != 0 ]]; then build=false; fi
@@ -74,6 +74,12 @@ jobs:
         with:
           repository: get-bb/bb
           ref: ${{ needs.discover.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: .intel-overlay
           persist-credentials: false
           fetch-depth: 1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
@@ -248,6 +254,30 @@ jobs:
           git diff --check
           git diff > "$RUNNER_TEMP/intel.patch"
           test -s "$RUNNER_TEMP/intel.patch"
+      - name: Add signed update client and compile rollback helper
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.BB_INTEL_UPDATE_PUBLIC_KEY }}
+          WILL_PUBLISH: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'schedule' || inputs.publish == true) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .intel-overlay/scripts/apply-signed-updater.py
+          git add -N apps/desktop/src/intel-updater.mjs
+          git diff --check
+          git diff > "$RUNNER_TEMP/intel.patch"
+          node --test .intel-overlay/scripts/test-updater.mjs
+          mkdir -p apps/desktop/intel-update-resources
+          swiftc -swift-version 5 -O -target x86_64-apple-macos13.0 .intel-overlay/scripts/intel-install.swift -o apps/desktop/intel-update-resources/bb-intel-install
+          node --input-type=module - <<'JS'
+          import {createPublicKey,generateKeyPairSync} from "node:crypto";
+          import {writeFileSync} from "node:fs";
+          const pem=process.env.UPDATE_PUBLIC_KEY?.trim();
+          if (!pem && process.env.WILL_PUBLISH==="true") throw Error("Configure repository update signing before publishing");
+          const key=pem?createPublicKey(pem):generateKeyPairSync("ed25519").publicKey;
+          if(key.asymmetricKeyType!=="ed25519")throw Error("Expected Ed25519 public key");
+          writeFileSync("apps/desktop/intel-update-resources/bb-intel-update-public.pem",key.export({type:"spki",format:"pem"}));
+          JS
+          bash .intel-overlay/scripts/test-macos-transaction.sh "$PWD/apps/desktop/intel-update-resources/bb-intel-install"
       - name: Install and build upstream runtime
         shell: bash
         run: |
@@ -396,6 +426,8 @@ jobs:
           mount="$(mktemp -d)"
           trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount" 2>/dev/null || true' EXIT
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          cmp apps/desktop/intel-update-resources/bb-intel-update-public.pem "$mount/bb.app/Contents/Resources/bb-intel-update-public.pem"
+          test -x "$mount/bb.app/Contents/Resources/bb-intel-install"
           mounted_arch="$(lipo -archs "$mount/bb.app/Contents/MacOS/bb")"
           echo "Mounted app architecture: $mounted_arch"
           test "$mounted_arch" = x86_64 || { echo "::error::DMG contains wrong architecture"; exit 1; }
@@ -404,6 +436,7 @@ jobs:
           trap - EXIT
           mkdir "$RUNNER_TEMP/deliver"
           cp "$dmg" "$RUNNER_TEMP/deliver/"
+          cp apps/desktop/intel-update-resources/bb-intel-update-public.pem "$RUNNER_TEMP/deliver/"
           cp LICENSE "$RUNNER_TEMP/deliver/LICENSE"
           cp "$RUNNER_TEMP/intel.patch" "$RUNNER_TEMP/deliver/intel.patch"
           printf 'upstream=%s\ntag=%s\ncommit=%s\nworkflow=%s\nrun=%s\n' get-bb/bb "$UPSTREAM_TAG" "$UPSTREAM_SHA" "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/deliver/BUILD-INFO.txt"
@@ -431,7 +464,7 @@ jobs:
           }
           (root / "desktop-version.json").write_text(json.dumps(feed, indent=2) + "\n")
           PY
-          (cd "$RUNNER_TEMP/deliver"; shasum -a 256 "bb-$VERSION-x64.dmg" desktop-version.json LICENSE intel.patch BUILD-INFO.txt > SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/deliver"; shasum -a 256 "bb-$VERSION-x64.dmg" desktop-version.json bb-intel-update-public.pem LICENSE intel.patch BUILD-INFO.txt > SHA256SUMS.txt)
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: bb-intel-${{ needs.discover.outputs.version }}
@@ -441,7 +474,7 @@ jobs:
 
   publish:
     needs: [discover, build]
-    if: github.event_name == 'schedule' || inputs.publish == true
+    if: github.ref_name == github.event.repository.default_branch && (github.event_name == 'schedule' || inputs.publish == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -453,7 +486,19 @@ jobs:
       UPSTREAM_SHA: ${{ needs.discover.outputs.sha }}
       REQUESTED_VERSION: ${{ inputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
       - name: Publish validated artifact only (never run upstream code here)
+        env:
+          BB_INTEL_UPDATE_PRIVATE_KEY: ${{ secrets.BB_INTEL_UPDATE_PRIVATE_KEY }}
+          BB_INTEL_UPDATE_PUBLIC_KEY: ${{ vars.BB_INTEL_UPDATE_PUBLIC_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -475,14 +520,24 @@ jobs:
           assert feed["files"] == [{"url": name, "sha512": digest, "size": Path(name).stat().st_size}]
           PY
           grep -Fx "commit=$UPSTREAM_SHA" BUILD-INFO.txt
-          tag="intel-v$VERSION-r1"
+          # GitHub's integration cannot create release tags across workflow changes.
+          # Refuse stale builds; the next scheduled run will rebuild the latest head.
+          default_branch="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)"
+          head="$(gh api "repos/$GITHUB_REPOSITORY/commits/$default_branch" --jq .sha)"
+          test "$head" = "$GITHUB_SHA" || { echo 'Workflow head changed during build; not publishing'; exit 1; }
+          node "$GITHUB_WORKSPACE/scripts/sign-release.mjs" "$dir" "$VERSION"
+          sha256sum intel-update.json intel-update.sig >> SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          tag="intel-v$VERSION-r2"
           state="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg t "$tag" '[.[][] | select(.tag_name==$t)] | first | if . == null then "missing" elif .draft then "draft" else "published" end')"
           if [[ "$state" == published ]]; then echo 'Already published'; exit 0; fi
           if [[ "$state" == missing ]]; then
-            printf 'Unofficial Intel x86_64 rebuild of %s (%s). Not signed with Apple Developer ID or notarized. Built and smoke-tested on macOS 15 Intel; older OS versions are not tested. Intel update checks enabled; Settings > Updates offers a download of the new Intel DMG. Native auto-install remains disabled (unsigned builds); quit BB and replace the app manually. SHA256SUMS.txt, patch and upstream license included.\n' "$UPSTREAM_TAG" "$UPSTREAM_SHA" > "$RUNNER_TEMP/notes.md"
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BB $VERSION Intel (Unofficial, updater r1)" --notes-file "$RUNNER_TEMP/notes.md" --draft
+            printf 'Unofficial Intel x86_64 rebuild of %s (%s). Not signed with Apple Developer ID or notarized. Built and smoke-tested on macOS 15 Intel; older OS versions are not tested. Install r2 once manually. Signed updates can stage automatically and install on next normal quit with bundle rollback if startup fails. No Apple notarization; macOS may require approval. Data migrations are not rolled back. SHA256SUMS.txt, patch and upstream license included.\n' "$UPSTREAM_TAG" "$UPSTREAM_SHA" > "$RUNNER_TEMP/notes.md"
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BB $VERSION Intel (Unofficial, updater r2)" --notes-file "$RUNNER_TEMP/notes.md" --draft
           fi
-          gh release upload "$tag" "bb-$VERSION-x64.dmg" desktop-version.json LICENSE intel.patch BUILD-INFO.txt SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$tag" "bb-$VERSION-x64.dmg" desktop-version.json intel-update.json intel-update.sig bb-intel-update-public.pem LICENSE intel.patch BUILD-INFO.txt SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          head="$(gh api "repos/$GITHUB_REPOSITORY/commits/$default_branch" --jq .sha)"
+          test "$head" = "$GITHUB_SHA" || { echo 'Workflow head changed; retaining draft'; exit 1; }
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$REQUESTED_VERSION" == "" ]]; then
             gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           else
