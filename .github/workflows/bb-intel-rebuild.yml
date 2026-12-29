@@ -142,29 +142,97 @@ jobs:
           pnpm --dir apps/desktop run smoke:packaged
           release="$PWD/apps/desktop/release"
           app="$(find "$release" -type d -name bb.app -print -quit)"
-          test -n "$app"
+          test -n "$app" || { echo "::error::Packaged bb.app not found"; exit 1; }
           binary="$app/Contents/MacOS/bb"
-          test "$(lipo -archs "$binary")" = x86_64
-          # Other-platform prebuilds may coexist in an npm package.
-          # Check active binaries, excluding explicitly platform-tagged foreign prebuilds.
-          count=0
-          while IFS= read -r -d '' f; do
-            case "$f" in
-              */prebuilds/darwin-arm64/*|*/prebuilds/linux-*/*|*/prebuilds/win32-*/*|*/@parcel/watcher-darwin-arm64/*|*/@parcel/watcher-linux-*/*|*/@parcel/watcher-win32-*/*) continue ;;
-            esac
-            if file "$f" | grep -q 'Mach-O'; then
-              lipo "$f" -verify_arch x86_64
-              count=$((count+1))
-            fi
-          done < <(find "$app" -type f \( -name '*.node' -o -name spawn-helper \) -print0)
-          test "$count" -gt 0
+          arch="$(lipo -archs "$binary")"
+          echo "Main executable: $arch"
+          test "$arch" = x86_64 || { echo "::error::Expected x86_64 executable"; exit 1; }
+          python3 - "$app" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          
+          app = Path(sys.argv[1])
+          magic = {bytes.fromhex(x) for x in (
+              'feedface', 'cefaedfe', 'feedfacf', 'cffaedfe',
+              'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca',
+          )}
+          
+          def excluded_platform(path):
+              parts = path.relative_to(app).parts
+              for i, part in enumerate(parts[:-1]):
+                  if part == 'prebuilds' and i + 1 < len(parts):
+                      target = parts[i + 1]
+                      if target in ('darwin-arm64', 'darwin-ia32') or target.startswith(('linux-', 'win32-', 'android-', 'freebsd-')):
+                          return 'foreign prebuild: ' + target
+              # Only trust explicit npm platform restrictions on the owning package.
+              for parent in path.parents:
+                  if parent == app:
+                      break
+                  if parent.parent.name != 'node_modules' and not (
+                      parent.parent.name.startswith('@') and parent.parent.parent.name == 'node_modules'
+                  ):
+                      continue
+                  manifest = parent / 'package.json'
+                  if not manifest.is_file():
+                      continue
+                  meta = json.loads(manifest.read_text())
+                  for field, host in (('os', 'darwin'), ('cpu', 'x64')):
+                      values = meta.get(field, [])
+                      if isinstance(values, str):
+                          values = [values]
+                      if isinstance(values, list):
+                          allowed = [v for v in values if not v.startswith('!')]
+                          if '!' + host in values or (allowed and host not in allowed and 'any' not in allowed):
+                              return f"{meta.get('name', parent.name)} {field}={values}"
+                  # A nested dependency has its own compatibility contract.
+                  break
+              return None
+          
+          checked = native = skipped = 0
+          failures = []
+          for root, dirs, files in os.walk(app):
+              for name in sorted(files):
+                  path = Path(root) / name
+                  if path.is_symlink() or not path.is_file():
+                      continue
+                  with path.open('rb') as handle:
+                      if handle.read(4) not in magic:
+                          continue
+                  desc = subprocess.check_output(['file', '-b', str(path)], text=True)
+                  if 'Mach-O' not in desc:
+                      continue
+                  rel = path.relative_to(app)
+                  archs = subprocess.check_output(['lipo', '-archs', str(path)], text=True).strip().split()
+                  reason = excluded_platform(path)
+                  if reason:
+                      print(f'SKIP {rel}: {" ".join(archs)} ({reason})', flush=True)
+                      skipped += 1
+                      continue
+                  print(f'CHECK {rel}: {" ".join(archs)}', flush=True)
+                  checked += 1
+                  if name.endswith('.node'):
+                      native += 1
+                  if 'x86_64' not in archs:
+                      failures.append(str(rel))
+          print(f'Mach-O audit: checked={checked}, native_addons={native}, foreign={skipped}, incompatible={len(failures)}', flush=True)
+          for path in failures:
+              print(f'::error::Missing x86_64 slice: {path}', flush=True)
+          if failures or not native:
+              sys.exit(1)
+          PY
           dmg="$release/bb-$VERSION-x64.dmg"
-          test -s "$dmg"
+          test -s "$dmg" || { echo "::error::Missing Intel DMG: $dmg"; exit 1; }
+          echo "Verifying DMG: $dmg"
           hdiutil verify "$dmg"
           mount="$(mktemp -d)"
           trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount" 2>/dev/null || true' EXIT
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
-          test "$(lipo -archs "$mount/bb.app/Contents/MacOS/bb")" = x86_64
+          mounted_arch="$(lipo -archs "$mount/bb.app/Contents/MacOS/bb")"
+          echo "Mounted app architecture: $mounted_arch"
+          test "$mounted_arch" = x86_64 || { echo "::error::DMG contains wrong architecture"; exit 1; }
           hdiutil detach "$mount"
           rmdir "$mount"
           trap - EXIT
