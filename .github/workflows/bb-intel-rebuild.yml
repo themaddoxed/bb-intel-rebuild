@@ -50,7 +50,7 @@ jobs:
           version="${tag#desktop-v}"
           sha="$(gh api "repos/get-bb/bb/commits/$tag" --jq .sha)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          target="intel-v$version"
+          target="intel-v$version-r1"
           existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg t "$target" '[.[][] | select(.tag_name==$t and (.draft|not))] | length')"
           build=true
           if [[ "$PUBLISH" == true && "$existing" != 0 ]]; then build=false; fi
@@ -94,13 +94,22 @@ jobs:
           [[ "$pm" =~ ^pnpm@[0-9]+\.[0-9]+\.[0-9]+$ ]]
           npm install --global "$pm"
           test "$(pnpm --version)" = "${pm#pnpm@}"
-      - name: Adapt upstream packaging and disable ARM update channel
+      - name: Adapt Intel packaging and enable safe manual update channel
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json
           from pathlib import Path
+          
+          def replace(path, old, new):
+              p = Path(path)
+              src = p.read_text()
+              assert src.count(old) == 1, f"Upstream changed: {path}: {old[:90]!r}"
+              p.write_text(src.replace(old, new))
+          
+          repo = 'https://github.com/themaddoxed/bb-intel-rebuild/releases'
+          base = repo + '/latest/download/'
           p = Path('apps/desktop/electron-builder.config.json')
           cfg = json.loads(p.read_text())
           targets = cfg['mac']['target']
@@ -111,29 +120,174 @@ jobs:
           assert cfg['afterPack'] == 'scripts/prepare-native-modules.cjs'
           cfg['mac']['identity'] = None
           cfg['mac']['notarize'] = False
+          cfg['publish'] = [{'channel': 'latest', 'provider': 'generic', 'url': base}]
           p.write_text(json.dumps(cfg, indent=2) + '\n')
-          p = Path('apps/desktop/src/desktop-update-provider.ts')
-          src = p.read_text()
-          old = '  if (args.platform === "macos" || args.platform === "windows") {'
-          assert src.count(old) == 1, 'Updater changed upstream: review required'
-          src = src.replace(old, '  if (args.platform === "macos" && process.arch === "x64") {\n    return { autoUpdate: false, versionCheck: false };\n  }\n' + old)
-          p.write_text(src)
+          
+          # run-electron-builder.mjs regenerates publish settings from this helper.
+          replace('apps/desktop/scripts/desktop-release-channel.mjs',
+              'return `https://github.com/get-bb/bb/releases/download/${releaseTag}/`;',
+              f'return "{base}";')
+          
+          provider = 'apps/desktop/src/desktop-update-provider.ts'
+          replace(provider,
+              'updateReleaseBaseUrl: `https://github.com/get-bb/bb/releases/download/${releaseTag}/`,',
+              f'updateReleaseBaseUrl: "{base}",')
+          replace(provider,
+              '  if (args.platform === "macos" || args.platform === "windows") {',
+              '  if (args.platform === "macos" && process.arch === "x64") {\n'
+              '    return { autoUpdate: false, versionCheck: true };\n'
+              '  }\n  if (args.platform === "macos" || args.platform === "windows") {')
+          replace(provider,
+              'export interface DesktopAutoUpdateFeedConfig {',
+              '''// The updater only offers downloads from the fixed Intel release repository.
+          export function createIntelManualUpdateUrl(version: string | null): string | undefined {
+            if (version === null || !/^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$/.test(version)) {
+              return undefined;
+            }
+            return `https://github.com/themaddoxed/bb-intel-rebuild/releases/download/intel-v${version}-r1/bb-${version}-x64.dmg`;
+          }
+          
+          export interface DesktopAutoUpdateFeedConfig {''')
+          
+          replace('packages/desktop-contract/src/info.ts',
+              '  serverDaemonLogsAvailable: z.boolean().optional(),',
+              '  serverDaemonLogsAvailable: z.boolean().optional(),\n'
+              '  manualUpdateUrl: z.string().url().optional(),')
+          
+          main = 'apps/desktop/src/main.ts'
+          replace(main,
+              '  createDesktopUpdateFeedUrl,',
+              '  createDesktopUpdateFeedUrl,\n  createIntelManualUpdateUrl,')
+          replace(main,
+              '    serverDaemonLogsAvailable: true,',
+              '    serverDaemonLogsAvailable: true,\n'
+              '    ...(info.platform === "macos" && process.arch === "x64" && info.updateAvailable\n'
+              '      ? { manualUpdateUrl: createIntelManualUpdateUrl(info.latestVersion) }\n'
+              '      : {}),')
+          replace(main,
+              'Desktop auto-install is disabled: only the Linux AppImage build can replace itself. Version checks still report new releases.',
+              'Desktop auto-install is disabled for this build. Version checks still report new releases.')
+          
+          replace('apps/desktop/src/preload.ts',
+              '  get updateAvailable() {',
+              '  get manualUpdateUrl() {\n    return currentInfo.manualUpdateUrl;\n  },\n  get updateAvailable() {')
+          
+          replace('apps/app/src/components/settings/UpdatesSettingsSection.tsx',
+              '''    if (desktopInfo.updateAvailable) {
+                return row(metadata, <RowStateControl state="update-available" />);
+              }''',
+              '''    if (desktopInfo.updateAvailable) {
+                const downloadUrl = desktopInfo.manualUpdateUrl;
+                if (downloadUrl !== undefined &&
+                    /^https:\\/\\/github\\.com\\/themaddoxed\\/bb-intel-rebuild\\/releases\\/download\\/intel-v[0-9.]+-r1\\/bb-[0-9.]+-x64\\.dmg$/.test(downloadUrl)) {
+                  return row(
+                    metadata,
+                    <RowStateControl
+                      state="update-available"
+                      buttonLabel="Download DMG"
+                      actionLabel="Download Intel update"
+                      onClick={() => openUrlInExternalBrowser(downloadUrl)}
+                    />,
+                    undefined,
+                    "Intel build: replace the app manually after downloading.",
+                  );
+                }
+                return row(metadata, <RowStateControl state="update-available" />);
+              }''')
+          replace('apps/app/src/hooks/useUpdateInventory.ts',
+              '    (desktopUpdateReady ? 1 : 0) +',
+              '    (desktopUpdateReady || desktopInfo?.manualUpdateUrl !== undefined ? 1 : 0) +')
+          
+          # Exercise the real IPC check with a newer mock Intel version in the packaged app.
+          smoke = 'apps/desktop/scripts/smoke-packaged-app.mjs'
+          replace(smoke,
+              '          expectedDesktopVersion,\n        ),',
+              '          "9999.0.0",\n        ),')
+          replace(smoke,
+              '      const info = await window.bbDesktop.getInfo();',
+              '      const info = await window.bbDesktop.checkForUpdates();')
+          replace(smoke,
+              '        info.version === expectedVersion;',
+              '        info.version === expectedVersion &&\n'
+              '        info.latestVersion === "9999.0.0" &&\n'
+              '        info.updateAvailable === true &&\n'
+              '        info.updateDownloaded === false &&\n'
+              '        info.manualUpdateUrl === "https://github.com/themaddoxed/bb-intel-rebuild/releases/download/intel-v9999.0.0-r1/bb-9999.0.0-x64.dmg";')
+          
+          # Keep the existing cross-platform tests meaningful for the Intel fork.
+          test = 'apps/desktop/test/desktop-update-provider.test.ts'
+          replace(test,
+              'import { resolveDesktopUpdateSupport } from "../src/desktop-update-provider.js";',
+              'import { createDesktopUpdateFeedUrl, createIntelManualUpdateUrl, resolveDesktopUpdateSupport } from "../src/desktop-update-provider.js";')
+          replace(test,
+              'it("enables both update paths on macOS", () => {',
+              'it("checks on macOS but disables native auto-install on Intel", () => {')
+          replace(test,
+              '''        platform: "macos",
+                }),
+              ).toEqual({ autoUpdate: true, versionCheck: true });''',
+              '''        platform: "macos",
+                }),
+              ).toEqual({ autoUpdate: process.arch !== "x64", versionCheck: true });''')
+          replace(test,
+              '  it("checks for and installs updates on Windows", () => {',
+              '''  it("uses only the Intel update feed and pinned DMG path", () => {
+              expect(createDesktopUpdateFeedUrl("macos")).toBe(
+                "https://github.com/themaddoxed/bb-intel-rebuild/releases/latest/download/desktop-version.json",
+              );
+              expect(createIntelManualUpdateUrl("0.52.1")).toBe(
+                "https://github.com/themaddoxed/bb-intel-rebuild/releases/download/intel-v0.52.1-r1/bb-0.52.1-x64.dmg",
+              );
+              for (const value of [null, "../0.52.1", "0.52.1-beta", "https://example.invalid", "01.2.3"]) {
+                expect(createIntelManualUpdateUrl(value)).toBeUndefined();
+              }
+            });
+          
+            it("checks for and installs updates on Windows", () => {''')
           PY
           git diff --check
-          git diff -- apps/desktop/electron-builder.config.json apps/desktop/src/desktop-update-provider.ts > "$RUNNER_TEMP/intel.patch"
+          git diff > "$RUNNER_TEMP/intel.patch"
+          test -s "$RUNNER_TEMP/intel.patch"
       - name: Install and build upstream runtime
         shell: bash
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile --prefer-offline
           pnpm exec turbo run build --filter=bb-app --filter=@bb/desktop --output-logs=new-only
+          pnpm --dir apps/desktop exec vitest run --config vitest.config.ts test/desktop-update-provider.test.ts test/desktop-update-check.test.ts
           ELECTRON_RUN_AS_NODE=1 pnpm --filter @bb/desktop exec electron --version
           test "$(ELECTRON_RUN_AS_NODE=1 pnpm --filter @bb/desktop exec electron -p process.arch)" = x64
+      - name: Probe macOS ad-hoc update signature compatibility
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf 'int main(void){return 0;}\n' > "$tmp/old.c"
+          printf 'int main(void){return 1;}\n' > "$tmp/new.c"
+          clang -arch x86_64 "$tmp/old.c" -o "$tmp/old"
+          clang -arch x86_64 "$tmp/new.c" -o "$tmp/new"
+          codesign --force --sign - --identifier dev.bb.update-probe "$tmp/old"
+          codesign --force --sign - --identifier dev.bb.update-probe "$tmp/new"
+          req="$(codesign -d -r- "$tmp/old" 2>&1 | sed -n 's/^designated => //p')"
+          if [[ -z "$req" ]]; then
+            echo 'Ad-hoc code has no designated requirement: the native updater cannot establish a stable identity.'
+            exit 0
+          fi
+          codesign --verify --strict -R="$req" "$tmp/old"
+          if codesign --verify --strict -R="$req" "$tmp/new"; then
+            echo 'Ad-hoc probe unexpectedly matches; real Squirrel install still needs a separate test.'
+          else
+            echo 'Ad-hoc update failed the old designated requirement; native auto-install remains disabled.'
+          fi
       - name: Package x64 using upstream afterPack
         working-directory: apps/desktop
         shell: bash
         run: |
           set -euo pipefail
+          node scripts/run-electron-builder.mjs --mac --x64 --print-config > "$RUNNER_TEMP/bb-builder-config.json"
+          node -e 'const c=require(process.argv[1]);if(c.publish[0].url!=="https://github.com/themaddoxed/bb-intel-rebuild/releases/latest/download/" || c.mac.target.some(t=>t.arch.join()!=="x64"))process.exit(1)' "$RUNNER_TEMP/bb-builder-config.json"
           node scripts/run-electron-builder.mjs --mac --x64 --publish never
       - name: Smoke test app and validate DMG
         shell: bash
@@ -253,7 +407,31 @@ jobs:
           cp LICENSE "$RUNNER_TEMP/deliver/LICENSE"
           cp "$RUNNER_TEMP/intel.patch" "$RUNNER_TEMP/deliver/intel.patch"
           printf 'upstream=%s\ntag=%s\ncommit=%s\nworkflow=%s\nrun=%s\n' get-bb/bb "$UPSTREAM_TAG" "$UPSTREAM_SHA" "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/deliver/BUILD-INFO.txt"
-          (cd "$RUNNER_TEMP/deliver"; shasum -a 256 "bb-$VERSION-x64.dmg" LICENSE intel.patch BUILD-INFO.txt > SHA256SUMS.txt)
+          # Publish a version feed for the manual-download path, not Squirrel's ZIP installer.
+          python3 - "$RUNNER_TEMP/deliver" "$VERSION" <<'PY'
+          import base64, datetime, hashlib, json, sys
+          from pathlib import Path
+          root, version = Path(sys.argv[1]), sys.argv[2]
+          name = f"bb-{version}-x64.dmg"
+          with (root / name).open("rb") as source:
+              digest = base64.b64encode(hashlib.file_digest(source, "sha512").digest()).decode()
+          feed = {
+              "schemaVersion": 1,
+              "channel": "latest",
+              "platform": "macos",
+              "version": version,
+              "releaseDate": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+              "releaseName": f"BB {version} Intel",
+              "releaseNotes": None,
+              "minimumSystemVersion": "22.0.0",
+              "files": [{"url": name, "sha512": digest, "size": (root / name).stat().st_size}],
+              "path": name,
+              "sha512": digest,
+              "stagingPercentage": None,
+          }
+          (root / "desktop-version.json").write_text(json.dumps(feed, indent=2) + "\n")
+          PY
+          (cd "$RUNNER_TEMP/deliver"; shasum -a 256 "bb-$VERSION-x64.dmg" desktop-version.json LICENSE intel.patch BUILD-INFO.txt > SHA256SUMS.txt)
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: bb-intel-${{ needs.discover.outputs.version }}
@@ -284,15 +462,27 @@ jobs:
           cd "$dir"
           sha256sum -c SHA256SUMS.txt
           test -s "bb-$VERSION-x64.dmg"
+          python3 - "$VERSION" <<'PY'
+          import base64, hashlib, json, sys
+          from pathlib import Path
+          version = sys.argv[1]
+          name = f"bb-{version}-x64.dmg"
+          feed = json.loads(Path("desktop-version.json").read_text())
+          with Path(name).open("rb") as source:
+              digest = base64.b64encode(hashlib.file_digest(source, "sha512").digest()).decode()
+          assert feed["schemaVersion"] == 1 and feed["channel"] == "latest" and feed["platform"] == "macos"
+          assert feed["version"] == version and feed["path"] == name and feed["sha512"] == digest
+          assert feed["files"] == [{"url": name, "sha512": digest, "size": Path(name).stat().st_size}]
+          PY
           grep -Fx "commit=$UPSTREAM_SHA" BUILD-INFO.txt
-          tag="intel-v$VERSION"
+          tag="intel-v$VERSION-r1"
           state="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg t "$tag" '[.[][] | select(.tag_name==$t)] | first | if . == null then "missing" elif .draft then "draft" else "published" end')"
           if [[ "$state" == published ]]; then echo 'Already published'; exit 0; fi
           if [[ "$state" == missing ]]; then
-            printf 'Unofficial Intel x86_64 rebuild of %s (%s). Not signed with Apple Developer ID or notarized. Built and smoke-tested on macOS 15 Intel; older OS versions are not tested. Official desktop auto-updates disabled; download future Intel releases manually. SHA256SUMS.txt, patch and upstream license included.\n' "$UPSTREAM_TAG" "$UPSTREAM_SHA" > "$RUNNER_TEMP/notes.md"
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BB $VERSION Intel (Unofficial)" --notes-file "$RUNNER_TEMP/notes.md" --draft
+            printf 'Unofficial Intel x86_64 rebuild of %s (%s). Not signed with Apple Developer ID or notarized. Built and smoke-tested on macOS 15 Intel; older OS versions are not tested. Intel update checks enabled; Settings > Updates offers a download of the new Intel DMG. Native auto-install remains disabled (unsigned builds); quit BB and replace the app manually. SHA256SUMS.txt, patch and upstream license included.\n' "$UPSTREAM_TAG" "$UPSTREAM_SHA" > "$RUNNER_TEMP/notes.md"
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BB $VERSION Intel (Unofficial, updater r1)" --notes-file "$RUNNER_TEMP/notes.md" --draft
           fi
-          gh release upload "$tag" "bb-$VERSION-x64.dmg" LICENSE intel.patch BUILD-INFO.txt SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$tag" "bb-$VERSION-x64.dmg" desktop-version.json LICENSE intel.patch BUILD-INFO.txt SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$REQUESTED_VERSION" == "" ]]; then
             gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           else
